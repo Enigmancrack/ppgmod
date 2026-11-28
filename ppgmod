@@ -1,0 +1,471 @@
+#!/usr/bin/env python3
+"""ppgmod — správce modů pro People Playground (Steam/Proton).
+
+Instaluje mody z .rar/.zip/.7z/.tar.gz/.tar.xz i z obyčejné složky, najde
+mod.json i v zanořených archivech, odstraní balast a umí mody vypnout/zapnout.
+
+Použití:
+  ppgmod install <soubor|složka> [--force] [--name JMÉNO]
+  ppgmod list
+  ppgmod remove <složka|Name> [--force]
+  ppgmod enable <složka|Name>
+  ppgmod disable <složka|Name>
+  ppgmod doctor
+  ppgmod path
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import zipfile
+
+DEFAULT_MODS = os.path.expanduser(
+    "~/.local/share/Steam/steamapps/common/People Playground/Mods"
+)
+MODS_DIR = os.path.abspath(
+    os.path.expanduser(os.environ.get("PPGMOD_DIR") or DEFAULT_MODS)
+).rstrip(os.sep)
+GAME_DIR = os.path.dirname(MODS_DIR)
+MANAGED = os.path.join(GAME_DIR, "People Playground_Data", "Managed")
+# People Playground scans every subdirectory of Mods/ as a mod, so a trash
+# folder inside Mods/ made it compile each removed copy again. Keep backups
+# outside the game tree and let PPGMOD_TRASH override the location.
+TRASH_DIR = os.path.abspath(
+    os.path.expanduser(os.environ.get("PPGMOD_TRASH") or "~/.local/share/ppgmod/trash")
+)
+KNOWN_PATCHED_DLL = "e9c91e1739c6345b834610957da4e07d"
+KNOWN_COMPILER = "66cea1dcb04a24d385cf722e3036731c"
+REQUIRED_CONFIG = {
+    "Hostname": "127.0.0.1",
+    "Port": 32513,
+    "ShutdownWhenGameNotFound": True,
+}
+
+JUNK_DIRS = {".vs", "obj", "bin", ".git", "__MACOSX", ".idea", ".trash"}
+JUNK_FILES = {".DS_Store", "Thumbs.db"}
+JUNK_EXTS = {".sln", ".csproj", ".user", ".suo"}
+TAR_EXTS = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")
+
+
+def die(msg):
+    print(f"chyba: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def md5(path):
+    import hashlib
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def sanitize(name):
+    for ch in '\\/:*?"<>|':
+        name = name.replace(ch, "_")
+    return name.strip().rstrip(".") or "Mod"
+
+
+def _run_extract(cmd):
+    r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                       text=True, errors="replace")
+    return r.returncode == 0, (r.stderr or "").strip()
+
+
+def extract(archive, dest):
+    ext = archive.lower()
+    if ext.endswith(".zip"):
+        try:
+            with zipfile.ZipFile(archive) as z:
+                z.extractall(dest)
+            return
+        except Exception as e:
+            die(f"nepodařilo se rozbalit ZIP {os.path.basename(archive)}: {e}")
+    if ext.endswith(TAR_EXTS):
+        try:
+            with tarfile.open(archive) as t:
+                try:
+                    t.extractall(dest, filter="data")
+                except TypeError:  # starší Python bez extract filteru
+                    t.extractall(dest)
+            return
+        except Exception as e:
+            die(f"nepodařilo se rozbalit TAR {os.path.basename(archive)}: {e}")
+
+    errors = []
+    seven = shutil.which("7z") or shutil.which("7za")
+    if seven:
+        ok, err = _run_extract([seven, "x", "-y", f"-o{dest}", archive])
+        if ok:
+            return
+        errors.append(f"7z rc≠0: {err.splitlines()[-1] if err else 'bez výstupu'}")
+    unrar = shutil.which("unrar")
+    if ext.endswith(".rar") and unrar:
+        ok, err = _run_extract([unrar, "x", "-y", archive, dest + os.sep])
+        if ok:
+            return
+        errors.append(f"unrar rc≠0: {err.splitlines()[-1] if err else 'bez výstupu'}")
+    detail = f" ({'; '.join(errors)})" if errors else ""
+    die(f"nepodařilo se rozbalit {os.path.basename(archive)}{detail}")
+
+
+def find_mod_roots(root):
+    hits = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in JUNK_DIRS]
+        if "mod.json" in filenames:
+            hits.append(dirpath)
+    return sorted(hits, key=lambda p: (p.count(os.sep), p))
+
+
+def read_meta(mod_dir, required=True):
+    path = os.path.join(mod_dir, "mod.json")
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            meta = json.load(f)
+    except Exception as e:
+        if required:
+            die(f"neplatný mod.json v {mod_dir}: {e}")
+        return {}
+    if not isinstance(meta, dict):
+        if required:
+            die(f"neplatný mod.json v {mod_dir}: očekávám objekt {{...}}")
+        return {}
+    return meta
+
+
+def copy_mod(src, dst):
+    def ignore(_dir, names):
+        out = []
+        for n in names:
+            if n in JUNK_DIRS or n in JUNK_FILES or os.path.splitext(n)[1].lower() in JUNK_EXTS:
+                out.append(n)
+        return out
+    shutil.copytree(src, dst, ignore=ignore, dirs_exist_ok=True)
+
+
+def installed_mods():
+    if not os.path.isdir(MODS_DIR):
+        return []
+    result = []
+    for entry in sorted(os.listdir(MODS_DIR)):
+        path = os.path.join(MODS_DIR, entry)
+        meta_file = os.path.join(path, "mod.json")
+        if os.path.islink(path):
+            continue
+        if os.path.isdir(path) and os.path.isfile(meta_file):
+            meta = read_meta(path, required=False)
+            result.append((entry, path, meta))
+    return result
+
+
+def resolve(name):
+    mods = installed_mods()
+    exact = [m for m in mods if m[0].lower() == name.lower()]
+    if exact:
+        return exact[0]  # přesná shoda složky má přednost
+    by_name = [m for m in mods
+               if str(m[2].get("Name", "")).strip().lower() == name.lower()]
+    if not by_name:
+        die(f"mod '{name}' nenalezen v {MODS_DIR}")
+    if len(by_name) > 1:
+        die("nejednoznačné jméno, použij název složky: "
+            + ", ".join(m[0] for m in by_name))
+    return by_name[0]
+
+
+def find_by_meta_name(name):
+    if not name:
+        return []
+    return [m for m in installed_mods()
+            if str(m[2].get("Name", "")).strip().lower() == name.strip().lower()]
+
+
+def duplicate_names(mods):
+    """Vrati {Name: [slozka, ...]} pro vsechny mody se shodnym Name."""
+    seen = {}
+    for folder, _path, meta in mods:
+        key = str(meta.get("Name", "")).strip().lower()
+        if key:
+            seen.setdefault(key, []).append(folder)
+    return {k: v for k, v in seen.items() if len(v) > 1}
+
+
+def cmd_install(args):
+    src = os.path.abspath(os.path.expanduser(args.path))
+    if not os.path.exists(src):
+        die(f"neexistuje: {src}")
+    if not os.path.isdir(MODS_DIR):
+        die(f"chybí složka modů: {MODS_DIR} (je hra nainstalovaná?)")
+
+    tmp = None
+    if os.path.isdir(src):
+        tree = src
+    else:
+        tmp = tempfile.mkdtemp(prefix="ppgmod-")
+        try:
+            extract(src, tmp)
+            tree = tmp
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+
+    stage = None
+    try:
+        roots = find_mod_roots(tree)
+        if not roots:
+            die("v archivu není mod.json — není to mod do People Playground?")
+        if len(roots) > 1 and roots[0].count(os.sep) == roots[1].count(os.sep):
+            die("víc mod.json na stejné úrovni:\n  " + "\n  ".join(roots))
+        root = roots[0]
+        meta = read_meta(root)
+        meta_name = meta.get("Name")
+        if meta_name is not None and not isinstance(meta_name, str):
+            die("mod.json: 'Name' musí být řetězec")
+        meta_name = (meta_name or "").strip()
+        name = sanitize(args.name or meta_name or os.path.basename(root))
+        dst = os.path.join(MODS_DIR, name)
+
+        # stejný mod pod jinou složkou (např. "Active Humans" vs "Active Humans!")
+        dup = find_by_meta_name(meta_name)
+        if dup:
+            if not args.force:
+                die(f"mod '{meta_name}' už je nainstalovaný ve složce "
+                    f"'{dup[0][0]}' (--force = přeinstalovat tam)")
+            dst = dup[0][1]
+            name = dup[0][0]
+
+        if os.path.exists(dst) and not args.force:
+            die(f"mod '{name}' už je nainstalovaný (přidej --force pro přeinstalaci)")
+
+        # ochrana: nikdy nekopírovat složku do sebe / nesmazat zdroj
+        src_real = os.path.realpath(src)
+        dst_real = os.path.realpath(dst)
+        if os.path.isdir(src) and (
+            src_real == dst_real
+            or src_real.startswith(dst_real + os.sep)
+            or dst_real.startswith(src_real + os.sep)
+        ):
+            die("zdroj a cíl se překrývají — tuhle složku nejde instalovat do sebe")
+
+        # připrav novou kopii vedle, teprve pak vyměň (žádné mazání naslepo)
+        stage = tempfile.mkdtemp(prefix=".ppgmod-new-", dir=MODS_DIR)
+        copy_mod(root, stage)
+
+        meta_path = os.path.join(stage, "mod.json")
+        staged = read_meta(stage)
+        staged["Active"] = True
+        staged.setdefault("GameVersion", "1.27.18")
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(staged, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+
+        backup = None
+        if os.path.exists(dst):
+            os.makedirs(TRASH_DIR, exist_ok=True)
+            backup = os.path.join(
+                TRASH_DIR, f"{name}-{time.strftime('%Y%m%d-%H%M%S')}"
+            )
+            if os.path.exists(backup):
+                backup += f"-{os.getpid()}"
+            os.replace(dst, backup)
+        try:
+            os.replace(stage, dst)
+            stage = None
+        except BaseException:
+            if backup and not os.path.exists(dst):
+                os.replace(backup, dst)
+            raise
+
+        scripts = staged.get("Scripts") or []
+        if not isinstance(scripts, list):
+            scripts = []
+        missing = [s for s in scripts
+                   if not isinstance(s, str)
+                   or not os.path.isfile(os.path.join(dst, s))]
+        print(f"nainstalováno: {name}")
+        print(f"  složka:  {dst}")
+        print(f"  autor:   {staged.get('Author', '?')}   verze: {staged.get('ModVersion', '?')}")
+        print(f"  skripty: {len(scripts)}")
+        if backup:
+            print(f"  záloha:  {backup}")
+        if missing:
+            print("  pozor: chybí skripty: " + ", ".join(map(str, missing)))
+        print("  (aktivní; hra mod zkompiluje při startu)")
+    finally:
+        if stage:
+            shutil.rmtree(stage, ignore_errors=True)
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def cmd_list(_args):
+    mods = installed_mods()
+    if not mods:
+        print(f"žádné mody v {MODS_DIR}")
+        return
+    print(f"{'složka':32} {'název':28} {'verze':8} {'autor':16} aktivní  skripty")
+    for folder, path, meta in mods:
+        active = "ano" if meta.get("Active", True) else "NE"
+        print(f"{folder[:32]:32} {str(meta.get('Name', '?'))[:28]:28} "
+              f"{str(meta.get('ModVersion', '?'))[:8]:8} {str(meta.get('Author', '?'))[:16]:16} "
+              f"{active:7}  {len(meta.get('Scripts') or [])}")
+    dups = duplicate_names(mods)
+    if dups:
+        print("\npozor: duplicitní Name:", file=sys.stderr)
+        for key, folders in dups.items():
+            print(f"  {key}: {', '.join(folders)}", file=sys.stderr)
+        print("  (použij název složky pro enable/disable/remove)", file=sys.stderr)
+
+
+def cmd_remove(args):
+    folder, path, meta = resolve(args.name)
+    if os.path.islink(path):
+        die(f"'{folder}' je symlink — odmítám mazat")
+    if not args.force:
+        if not sys.stdin.isatty():
+            die("v neinteraktivním režimu přidej --force")
+        answer = input(f"Opravdu odstranit {folder} (Name: {meta.get('Name', '?')})? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes", "a", "ano"):
+            die("zrušeno")
+    os.makedirs(TRASH_DIR, exist_ok=True)
+    trash = os.path.join(TRASH_DIR, f"{folder}-{time.strftime('%Y%m%d-%H%M%S')}")
+    if os.path.exists(trash):
+        trash += f"-{os.getpid()}"
+    os.replace(path, trash)
+    print(f"odstraněno: {folder}")
+    print(f"  (v koši: {trash})")
+
+
+def _write_meta(path, meta):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def set_active(args, value):
+    folder, path, meta = resolve(args.name)
+    if os.path.islink(path):
+        die(f"'{folder}' je symlink — odmítám přepisovat")
+    meta["Active"] = value
+    _write_meta(os.path.join(path, "mod.json"), meta)
+    print(f"{folder}: Active = {value}")
+
+
+def cmd_doctor(_args):
+    ok = True
+    print(f"herna:       {GAME_DIR}")
+    print(f"mody:        {MODS_DIR}")
+
+    dll = os.path.join(MANAGED, "Assembly-CSharp.dll")
+    if not os.path.isfile(dll):
+        print("Assembly-CSharp.dll: CHYBÍ")
+        ok = False
+    else:
+        h = md5(dll)
+        good = h == KNOWN_PATCHED_DLL
+        print(f"Assembly-CSharp.dll: {h}  "
+              f"{'patch OK' if good else 'NEZNÁMÝ (update hry? znovu aplikuj patch)'}")
+        ok &= good
+
+    compiler_dir = os.path.join(GAME_DIR, "ppgModCompiler")
+    comp = os.path.join(compiler_dir, "PPGModCompiler.dll")
+    if not os.path.isfile(comp):
+        print("PPGModCompiler.dll:  CHYBÍ")
+        ok = False
+    else:
+        h = md5(comp)
+        good = h == KNOWN_COMPILER
+        print(f"PPGModCompiler.dll:  {h}  "
+              f"{'patch OK' if good else 'NEZNÁMÝ (update hry? znovu aplikuj patch)'}")
+        ok &= good
+
+    exe = os.path.join(compiler_dir, "PPGModCompiler.exe")
+    if not os.path.isfile(exe):
+        print("PPGModCompiler.exe:  CHYBÍ")
+        ok = False
+
+    cfg = os.path.join(compiler_dir, "config.json")
+    try:
+        with open(cfg, encoding="utf-8-sig") as f:
+            config = json.load(f)
+    except Exception as e:
+        config = None
+        print(f"config.json:         CHYBÍ/neplatný ({e})")
+        ok = False
+    if config is not None and not isinstance(config, dict):
+        print("config.json:         ŠPATNÝ obsah (čekám objekt {...})")
+        config = None
+        ok = False
+    if isinstance(config, dict):
+        bad = {k: (config.get(k), v) for k, v in REQUIRED_CONFIG.items()
+               if config.get(k) != v}
+        if bad:
+            print("config.json:         ŠPATNÝ obsah: " + ", ".join(
+                f"{k}={got!r} (čekám {want!r})" for k, (got, want) in bad.items()))
+            ok = False
+        else:
+            print("config.json:         OK")
+
+    mods = installed_mods()
+    print(f"nainstalované mody: {len(mods)}")
+    for key, folders in duplicate_names(mods).items():
+        print(f"pozor: duplicitní Name '{key}': {', '.join(folders)}")
+    print("\nstav: " + ("v pořádku" if ok else "pozor — viz výše"))
+    return 0 if ok else 1
+
+
+def cmd_path(_args):
+    print(MODS_DIR)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="ppgmod", description="Správce modů pro People Playground")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pi = sub.add_parser("install", help="nainstalovat mod z archivu nebo složky")
+    pi.add_argument("path")
+    pi.add_argument("--force", action="store_true", help="přeinstalovat, pokud už existuje")
+    pi.add_argument("--name", help="vynutit název složky")
+    pi.set_defaults(func=cmd_install)
+
+    pl = sub.add_parser("list", help="vypsat nainstalované mody")
+    pl.set_defaults(func=cmd_list)
+
+    pr = sub.add_parser("remove", help="odstranit mod (přesune do Mods/.trash)")
+    pr.add_argument("name")
+    pr.add_argument("--force", action="store_true", help="bez potvrzení")
+    pr.set_defaults(func=cmd_remove)
+
+    pe = sub.add_parser("enable", help="označit mod jako aktivní")
+    pe.add_argument("name")
+    pe.set_defaults(func=lambda a: set_active(a, True))
+
+    pd = sub.add_parser("disable", help="označit mod jako neaktivní")
+    pd.add_argument("name")
+    pd.set_defaults(func=lambda a: set_active(a, False))
+
+    pc = sub.add_parser("doctor", help="zkontrolovat patch hry a kompilér")
+    pc.set_defaults(func=cmd_doctor)
+
+    pp = sub.add_parser("path", help="vypsat složku modů")
+    pp.set_defaults(func=cmd_path)
+
+    args = p.parse_args()
+    try:
+        r = args.func(args)
+        sys.exit(r or 0)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
